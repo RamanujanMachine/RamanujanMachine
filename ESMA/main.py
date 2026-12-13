@@ -1,3 +1,24 @@
+"""
+ESMA command line entry point.
+
+``-mode build`` builds (and optionally pickles) a generic LHS enumeration in the variable
+``x``; ``-mode search`` runs a full ESMA search for one of ``ramanujan.constants.g_const_dict``.
+
+Exact-integer sieve options (issue #34, additive; defaults are the new pipeline):
+
+* ``-lhs_mode {canonical,legacy}`` - canonical exact-integer LHS enumeration (default) or
+  the legacy ``sympy.simplify`` based one;
+* ``-primes P1 P2 ...`` - primes for the modular Berlekamp-Massey sieve
+  (default ``199 1000000007 1000000009``; ``-primes 199`` reproduces the legacy search);
+* ``-no_early_abort`` - disable the sound early abort of provably hopeless candidates;
+* ``-crt_confirm`` - additionally require an exactly Z-verified CRT-reconstructed
+  integer recurrence before accepting a candidate (may only drop candidates).
+
+See ``ESMA/enumerate_over_signed_rcf.py``, ``ESMA/canonical_lhs.py``, ``ESMA/modular_bm.py``
+and ``ESMA/docs/issue34_analysis.md`` for details. ``ESMA/APITesting.py`` and
+``ESMA/benchmark_issue34.py`` exercise the API.
+"""
+
 import os
 import sys
 import argparse
@@ -27,7 +48,8 @@ def get_lhs_generator(generator_name, args):
         if args.poly_deg <= 0 or not isinstance(args.coeff_lim, int) or args.coeff_lim <= 0:
             print("Degree and limits must be positive. Expecting a single coefficient limit.")
             raise AttributeError
-        return lhs_generators.create_standard_lhs(args.poly_deg, args.coeff_lim, args.out_dir, do_print=(not args.no_print))
+        return lhs_generators.create_standard_lhs(args.poly_deg, args.coeff_lim, args.out_dir,
+                                                  do_print=(not args.no_print), mode=args.lhs_mode)
 
 
 # Initialize the argument parser that accepts inputs from the end user
@@ -69,6 +91,17 @@ Currently the you can use only this enumerator:
                              help='Minimum degree from which to search. Useful for breaking up searches.')
     srcf_parser.add_argument('-coeff_lim', type=int, nargs='?', default=None, const=None,
                              help='Maximum absolute value for the coefficients of the LHS function')
+
+    # Exact-integer sieve options (issue #34). Defaults match the new canonical pipeline.
+    srcf_parser.add_argument('-lhs_mode', choices=['canonical', 'legacy'], default='canonical',
+                             help='LHS enumeration algorithm: exact integer canonical generation (default) '
+                                  'or the legacy sympy.simplify based enumeration')
+    srcf_parser.add_argument('-primes', type=int, nargs='+', default=None,
+                             help='Primes for the modular Berlekamp-Massey sieve (default: 199 1000000007 1000000009)')
+    srcf_parser.add_argument('-no_early_abort', action='store_true',
+                             help='Disable the sound early abort of hopeless candidates')
+    srcf_parser.add_argument('-crt_confirm', action='store_true',
+                             help='Require a CRT-reconstructed integer recurrence verified exactly over Z')
     return parser
 
 def enumerate_over_signed_rcf_main(args):
@@ -109,7 +142,11 @@ def enumerate_over_signed_rcf_main(args):
                                          min_deg=args.min_deg,
                                          depth=args.depth,
                                          out_dir=args.out_dir,
-                                         do_print=(not args.no_print))
+                                         do_print=(not args.no_print),
+                                         lhs_mode=args.lhs_mode,
+                                         primes=args.primes,
+                                         early_abort=(not args.no_early_abort),
+                                         crt_confirm=args.crt_confirm)
         return results
 
 
