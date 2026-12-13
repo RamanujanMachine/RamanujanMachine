@@ -182,6 +182,40 @@ class GeneralizedContinuedFraction(object):
         pprint(self.sym_expression(n))
 
     @classmethod
+    def iter_from_irrational_constant(cls, const_gen, b_):
+        """
+        Incremental version of :meth:`from_irrational_constant`: a generator yielding the
+        exact integer terms ``a_i`` of the signed generalized continued fraction one at a
+        time.
+
+        The logic (Mobius transform composition, ``floor``/``ceil`` selection, precision
+        behaviour) is identical to :meth:`from_irrational_constant`; the only difference is
+        that the caller may stop consuming terms early.  A :class:`ZeroDivisionError` is
+        raised while iterating, exactly where the batch version would raise it (rational
+        input or insufficient precision).
+
+        :param const_gen: must be a generator function (implemented ``const_gen()``).
+                          this will give us the constant
+        :type const_gen: function
+        :param b_: series of nominators for the generalized continued fraction
+        """
+        const = const_gen()  # could be useful to have better precision along the way
+        a_0 = floor(const) if b_[0] > 0 else ceil(const)
+        yield a_0
+        k = MobiusTransform(np.array([[1, -a_0], [0, 1]]))  # x = x - a[0]
+        for i in range(1, len(b_)):
+            k_rcp = MobiusTransform(np.array([[0, b_[i - 1]], [1, 0]], dtype=object)) * k  # 1) calculate floor(b[i]/x)
+            try:
+                rcp = k_rcp(const)  # 1) (**)
+            except ZeroDivisionError:
+                print("Finished extraction sooner than expected. Rational input, or insufficient precision.")
+                raise ZeroDivisionError
+            a_i = floor(rcp) if b_[i] > 0 else ceil(rcp)  # 2) find a_i
+            yield a_i
+            next_transform = MobiusTransform(np.array([[0, b_[i-1]], [1, a_i]], dtype=object))  # 3) x = b[i]/x - a[i]
+            k = next_transform.inverse() * k
+
+    @classmethod
     def from_irrational_constant(cls, const_gen, b_):
         """
         if b_ is all '1's and s_ is not defined, this is the known algorithm written with mobius transforms:
@@ -194,19 +228,7 @@ class GeneralizedContinuedFraction(object):
         :type const_gen: function
         :param b_: series of nominators for the generalized continued fraction
         """
-        const = const_gen()  # could be useful to have better precision along the way
-        a_ = [floor(const) if b_[0] > 0 else ceil(const)]
-        k = MobiusTransform(np.array([[1, -a_[0]], [0, 1]]))  # x = x - a[0]
-        for i in range(1, len(b_)):
-            k_rcp = MobiusTransform(np.array([[0, b_[i - 1]], [1, 0]], dtype=object)) * k  # 1) calculate floor(b[i]/x)
-            try:
-                rcp = k_rcp(const)  # 1) (**)
-            except ZeroDivisionError:
-                print("Finished extraction sooner than expected. Rational input, or insufficient precision.")
-                raise ZeroDivisionError
-            a_.append(floor(rcp) if b_[i] > 0 else ceil(rcp))  # 2) find a_i
-            next_transform = MobiusTransform(np.array([[0, b_[i-1]], [1, a_[i]]], dtype=object))  # 3) x = b[i]/x - a[i]
-            k = next_transform.inverse() * k
+        a_ = list(cls.iter_from_irrational_constant(const_gen, b_))
         return cls(a_, b_)
 
     def __eq__(self, other):

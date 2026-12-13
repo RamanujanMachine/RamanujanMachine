@@ -10,13 +10,17 @@ Similar to the series generators of the MITM flavor. Here we chose patterns for 
 The enumeration of the LHS is a substantial part of the search. 
 """
 
-def create_standard_lhs(poly_deg, coefficients_limit, out_path=None, do_print=True):
+def create_standard_lhs(poly_deg, coefficients_limit, out_path=None, do_print=True, mode='canonical'):
     """
     Prepares generic LHS enumerations (variable 'x'). When used later in searching conjectures- 'x' will be substituted
     to any constant.
     :param poly_deg: Degree of polynomials in rational function.
     :param coefficients_limit: Limit for coefficients (symmetrical).
-    :param out_dir: Directory for saving the binary LHS enumeration.
+    :param out_path: file path for saving the binary LHS enumeration. (opt)
+    :param do_print: print progress. (opt)
+    :param mode: 'canonical' (default) builds the enumeration with the exact integer canonical
+                 generator (ESMA/canonical_lhs.py); 'legacy' uses the historic sympy.simplify
+                 based enumeration. (opt)
     :return: List of standard generic LHS enumerations that can later be used for enumerating over any constant.
     """
     if do_print:
@@ -24,7 +28,7 @@ def create_standard_lhs(poly_deg, coefficients_limit, out_path=None, do_print=Tr
     strt = time()
     x = symbols('x')
     enum = SignedRcfEnumeration(sym_constant=x, cycle_len_range=None, coefficients_limit=coefficients_limit,
-                                poly_deg=poly_deg, do_print=do_print)
+                                poly_deg=poly_deg, do_print=do_print, lhs_enumeration=mode)
     generic_variations = enum.create_rational_variations_enum()
     if out_path is not None:
         with open(out_path, 'wb') as file:

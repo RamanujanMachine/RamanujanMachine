@@ -6,6 +6,8 @@ import mpmath
 import sympy
 from sympy import lambdify, Rational
 from massey import slow_massey
+from canonical_lhs import create_canonical_lhs_enumeration, canonical_pairs
+from modular_bm import MultiPrimeBerlekampMassey, should_abort, reconstruct_integer_recurrence
 from EfficientGCF import EfficientGCF
 from ramanujan.utils.mobius import GeneralizedContinuedFraction
 from ramanujan.utils.convergence_rate import calculate_convergence
@@ -16,6 +18,22 @@ LFSR - Linear Feedback Shift Register. With initial conditions, it can represent
        Form of the  output of Berlekamp–Massey algorithm. A finite LFSR indicates sequence has an underlying structure.
 LHS - Some parametric function f(constant, coefficients). By default, rational functions with integer coefficients.
       However, any parametric function can be used by writing a fitting generator (See lhs_generators.py)
+
+Exact-integer pipeline (issue #34)
+----------------------------------
+The search is a three step procedure (see SignedRcfEnumeration):
+1) enumerate LHS rational functions x sign-periods (the domain);
+2) for every candidate, extract the signed-RCF term sequence ``a_`` incrementally and run a
+   streaming Berlekamp-Massey over several prime fields, aborting as soon as the candidate
+   is provably hopeless (``0`` term, or running modular LFSR longer than a sound threshold);
+3) validate survivors numerically to 100 decimal digits.
+
+LHS enumeration is done by ``canonical_lhs.create_canonical_lhs_enumeration`` (exact integer
+Stern-Brocot style canonical pairs, no per-candidate ``sympy.simplify``).  The modular
+Berlekamp-Massey sieve lives in ``modular_bm`` and is a *superset-preserving* filter: it
+can only drop candidates that provably cannot have a short integer recurrence.  The
+legacy code path remains available (``lhs_enumeration='legacy'`` and/or
+``primes=(prime,)`` and ``early_abort=False``).
 """
 
 def clear_end_zeros(items):
@@ -55,12 +73,14 @@ def create_series_from_shift_reg(poly_a, initials, n):
 class SignedRcfEnumeration(object):
 
     def __init__(self, sym_constant, cycle_len_range, depth=100, coefficients_limit=None, poly_deg=None, min_deg=None,
-                 prime=199, custom_enum=None, do_print=True):
+                 prime=199, custom_enum=None, do_print=True, lhs_enumeration='canonical', primes=None,
+                 early_abort=True, threshold=None, crt_confirm=False):
         """
         Initialize search engine.
         Basically, this is a 3 step procedure:
         1) Enumerates LHS symbolic expressions of functions of the constant, and non repeating sign periods.
-        2) Iterates through domain. With low precision extracts a series. Checks if massey-pretty. Saves hits.
+        2) Iterates through domain. Streaming extraction + modular massey (with sound early abort). Checks if
+           massey-pretty. Saves hits.
         3) Refine results - takes results from (2) and validate them to 100 decimal digits.
         Note that the structure of the enumeraion (and in fact of the problem), makes it possible to divide
         any domain to separate domains with respect to the signed periods, polynom degrees, but not the coefficients
@@ -73,9 +93,27 @@ class SignedRcfEnumeration(object):
         :param coefficients_limit: Range of coefficients for the rational function on the LHS.
         :param poly_deg: Maximum degree of numerator and denominator polynomials in the rational LHS.
         :param min_deg: Used to exclude lower degree numerator and denominator polynomials in rational LHS from search.
-        :param prime: Prime number in use by Massey algorithm.
+                       (Only enforced by the canonical LHS enumeration - the legacy code path has a historic bug
+                       where the filter is always true; it is kept for backward compatibility.)
+        :param prime: Prime number in use by the legacy Massey algorithm (kept for backward compatibility). It is
+                      used as the single prime when ``primes`` is None and a non-default ``prime`` was requested.
         :param custom_enum: A ready-made enumeration that only requires substituting a variable 'x' with the constant.
         :param do_print: Print outputs (Used as False primarily for unit tests).
+        :param lhs_enumeration: ``'canonical'`` (default) uses exact integer canonical LHS generation
+                                (canonical_lhs module); ``'legacy'`` runs the historic sympy.simplify based
+                                enumeration.
+        :param primes: primes for the modular Massey sieve. ``None`` (default) means the multi-prime default
+                       ``(199, 1000000007, 1000000009)`` (or ``(prime,)`` when a non-default ``prime`` was
+                       passed, preserving historic behaviour). ``primes=(199,)`` reproduces the legacy search.
+        :param early_abort: enable the sound early abort of hopeless candidates (see modular_bm module docstring).
+                             Aborting never loses a result: the filter is superset-preserving.
+        :param threshold: maximal LFSR length (linear complexity) admitted during the search. ``None`` (default)
+                          means ``beauty_standard - 1 = depth//4 - 1``, which keeps the accept condition
+                          ``len(lfsr polynomial) < beauty_standard`` unchanged.
+        :param crt_confirm: when True, additionally reconstruct the integer recurrence from all primes (CRT) and
+                            verify it exactly over Z before accepting a candidate. This can only *drop* candidates
+                            whose modular LFSRs disagree / whose CRT recurrence does not verify; it can never add
+                            or corrupt results. Disabled by default so results stay identical to legacy.
         """
         self.enum_dps = 500
         self.verify_dps = 1000
@@ -99,8 +137,42 @@ class SignedRcfEnumeration(object):
         """
         self.verify_depth = 1000
         self.prime = prime
+        if lhs_enumeration not in ('canonical', 'legacy'):
+            raise ValueError("lhs_enumeration must be 'canonical' or 'legacy'")
+        self.lhs_enumeration = lhs_enumeration
+        if primes is None:
+            if prime == 199:
+                primes = (199, 1000000007, 1000000009)
+            else:
+                primes = (prime,)
+        self.primes = tuple(int(p) for p in primes)
+        if not self.primes:
+            raise ValueError('at least one prime is required')
+        for p in self.primes:
+            if p < 2:
+                raise ValueError('primes must be integers >= 2')
+        self.early_abort = early_abort
+        self.threshold = (self.beauty_standard - 1) if threshold is None else threshold
+        self.crt_confirm = crt_confirm
         self.custom_enum = custom_enum
         self.do_print = do_print
+        self.search_stats = self._new_search_stats()
+
+    @staticmethod
+    def _new_search_stats():
+        """Counters of the preliminary search (used by benchmark_issue34.py and diagnostics)."""
+        return {
+            'candidates': 0,
+            'sign_periods_skipped': 0,
+            'aborted_zero': 0,
+            'aborted_threshold': 0,
+            'aborted_exception': 0,
+            'terms_extracted': 0,
+            'accepted': 0,
+            'crt_rejected': 0,
+            'reached_verification': 0,
+        }
+
 
     def create_sign_seq_enumeration(self):
         """
@@ -134,9 +206,37 @@ class SignedRcfEnumeration(object):
         Creates a list of all possible rational expressions for the LHS.
         Expressions saved as sympy-simplified, positive expressions to reduce redundancy.
         Additional checks are performed to exclude degenerated cases.
+
+        With ``lhs_enumeration='canonical'`` (default) the enumeration is produced by
+        ``canonical_lhs.create_canonical_lhs_enumeration``: exact integer canonical pairs,
+        one expression per distinct rational function up to sign (i.e. up to the ``abs``
+        used by the search), in breadth-first coefficient-height order.  No per-candidate
+        symbolic simplification is performed.  With ``lhs_enumeration='legacy'`` the
+        historic ``sympy.simplify`` based code path runs unchanged.
         """
         if self.do_print:
             print("Starting enumeration over LHS")
+        if self.lhs_enumeration == 'legacy':
+            return self._create_rational_variations_enum_legacy()
+        start = time()
+        min_degree = self.min_deg if self.min_deg is not None else 0
+        expressions = create_canonical_lhs_enumeration(self.poly_deg, self.coeff_lim,
+                                                       min_degree=min_degree, symbol=self.const_sym)
+        if self.do_print:
+            print("Canonical LHS enumeration produced {} distinct expressions.".format(len(expressions)))
+            print("Took {} seconds".format(round(time() - start, 2)))
+        return expressions
+
+    def _create_rational_variations_enum_legacy(self):
+        """
+        Historic (buggy) LHS enumeration, kept for backward compatibility.
+
+        Enumerates all raw coefficient pairs of length ``poly_deg+1`` (so the ``min_deg``
+        filter ``len(numer) >= min_deg+1`` is always true - a documented bug), simplifies
+        every candidate with ``sympy.simplify`` and deduplicates ``abs(simplified ratio)``.
+        The resulting set can contain the same rational function several times with
+        different sympy structure.
+        """
         unsimplified = (2*self.coeff_lim + 1) ** (2*(self.poly_deg + 1))
         if self.do_print:
             print("Number of variations before simplification is: {}".format(unsimplified))
@@ -169,8 +269,9 @@ class SignedRcfEnumeration(object):
             if abs(var_sym) not in expressions:
                 expressions.add(abs(var_sym))
         if self.do_print:
-            ("Finished enumerations. Took {}  seconds".format(round(time()-start, 2)))
+            print("Finished enumerations. Took {}  seconds".format(round(time()-start, 2)))
         return expressions
+
 
     def find_signed_rcf_conj(self):
         """
@@ -179,7 +280,21 @@ class SignedRcfEnumeration(object):
         extraction->massey->check->save.
         Additional checks are performed to exclude degenerated cases.
         If a generic enumeration is given will use it instead of enumerating.
+
+        The extraction is *incremental* (issue #34): terms are produced one at a time by
+        ``GeneralizedContinuedFraction.iter_from_irrational_constant`` and are fed into one
+        streaming Berlekamp-Massey engine per prime.  The candidate is abandoned as soon as
+        (a) a term is ``0`` (legacy discards such candidates), (b) any prime's running
+        linear complexity exceeds ``self.threshold`` (sound early abort, see ``modular_bm``)
+        or (c) the extraction raises ``ZeroDivisionError``.  Survivors are checked exactly
+        as before: ``len(lfsr polynomial) < self.beauty_standard``.
+
+        The saved tuple shape ``[lhs, sign_period, a_[:L], lfsr]`` is unchanged; ``lfsr`` is
+        the Berlekamp-Massey polynomial of the *first* prime, exactly as the legacy code
+        produced it with its single ``prime``.
         """
+        self.search_stats = self._new_search_stats()
+        stats = self.search_stats
         inter_results = []
         redundant_cycles = set()
         # Enumerate:
@@ -203,19 +318,28 @@ class SignedRcfEnumeration(object):
         start = time()
         # Iterate
         bad_variation = []
+        last_var = None
+        last_var_gen = None
         for instance in itertools.product(lhs, sign_seqs):
             count += 1
+            stats['candidates'] += 1
             var, sign_period = instance[0], list(instance[1])
             if var == bad_variation:
+                stats['sign_periods_skipped'] += 1
                 continue
             bad_variation = []
             if ''.join([str(c) for c in sign_period]) in redundant_cycles:
+                stats['sign_periods_skipped'] += 1
                 continue
             # if this cycle was not redundant it renders some future cycles redundant:
             for i in range(2, (self.max_cycle_len // len(sign_period)) + 1):
                 redun = sign_period * i
                 redundant_cycles.add(''.join([str(c) for c in redun]))
-            var_gen = lambdify((), var, modules="mpmath")
+            # consecutive instances share their LHS (product varies the sign period first)
+            if var is not last_var:
+                last_var = var
+                last_var_gen = lambdify((), var, modules="mpmath")
+            var_gen = last_var_gen
             seq_len = len(sign_period)
             if (count % checkpoint == 0) and (self.do_print):
                 print("\n{}% of domain searched.".format(round(100 * count / domain_size, 2)))
@@ -223,24 +347,47 @@ class SignedRcfEnumeration(object):
                 print("{} minutes passed.\n".format(round((time() - start) / 60, 2)))
             b_ = (sign_period * ((self.depth // seq_len) + 1))  # Concatenate periods to form sequence.
             b_ = b_[:self.depth]  # Cut to proper size.
+            terms = []
+            engines = MultiPrimeBerlekampMassey(self.primes)
+            aborted = False
             with mpmath.workdps(self.enum_dps):
                 try:
-                    signed_rcf = GeneralizedContinuedFraction.from_irrational_constant(const_gen=var_gen, b_=b_)
+                    for term in GeneralizedContinuedFraction.iter_from_irrational_constant(const_gen=var_gen, b_=b_):
+                        if term == 0:
+                            # legacy discards any candidate containing a zero term
+                            stats['aborted_zero'] += 1
+                            aborted = True
+                            break
+                        terms.append(term)
+                        lengths = engines.update(term)
+                        if self.early_abort and any(should_abort(length, self.threshold) for length in lengths):
+                            stats['aborted_threshold'] += 1
+                            aborted = True
+                            break
                 except ZeroDivisionError:
+                    stats['aborted_exception'] += 1
                     if self.do_print:
                         print('lhs:')
                     sympy.pprint(var)
                     bad_variation = var
                     continue
-            a_ = signed_rcf.a_
-            if 0 in a_:
+            stats['terms_extracted'] += len(terms)
+            if aborted:
                 continue
-            if len(a_) < self.depth:
+            if len(terms) < self.depth:
                 continue
-            a_lfsr = list(slow_massey(a_, self.prime))
+            a_lfsr = list(engines.coefficients(0))
             clear_end_zeros(a_lfsr)
             if len(a_lfsr) < self.beauty_standard:
-                inter_results.append([var, sign_period, a_[:(len(a_lfsr)-1)], a_lfsr])
+                if self.crt_confirm:
+                    confirmed = reconstruct_integer_recurrence(terms, self.primes,
+                                                              max_length=self.threshold)
+                    if confirmed is None:
+                        stats['crt_rejected'] += 1
+                        continue
+                stats['accepted'] += 1
+                inter_results.append([var, sign_period, terms[:(len(a_lfsr)-1)], a_lfsr])
+        stats['reached_verification'] = len(inter_results)
         return inter_results
 
     def verify_results(self, results):
@@ -338,7 +485,8 @@ class SignedRcfEnumeration(object):
 
 
 def esma_search_wrapper(constant, custom_enum, poly_deg, coeff_lim,
-                   cycle_range, min_deg, depth, out_dir=None, do_print=True):
+                   cycle_range, min_deg, depth, out_dir=None, do_print=True,
+                   lhs_mode='canonical', primes=None, early_abort=True, crt_confirm=False):
     """
     A Wrapper for searching using ESMA (currently without multiprocessing).
     :param constant: sympy constant
@@ -350,16 +498,24 @@ def esma_search_wrapper(constant, custom_enum, poly_deg, coeff_lim,
     :param depth: Number of elements of a series to extract. Relates to length of typical LFSRs  of the consant. (opt)
     :param out_dir: Path of director to save result binaries. (opt)
     :param do_print: Print outputs (Used as False primarily for unit tests). (opt)
+    :param lhs_mode: 'canonical' (default, exact integer generation) or 'legacy' (sympy.simplify based). (opt)
+    :param primes: primes for the modular Massey sieve; None means the multi-prime default. (opt)
+    :param early_abort: use the sound early abort of hopeless candidates. (opt)
+    :param crt_confirm: additionally require a CRT-reconstructed integer recurrence verified over Z. (opt)
     :return: A list of results of the form [lhs(sympy), sign_period, a_initialization, a_LFSR].
              Dictionary, maps strings of values to lists of recurring results sharing value. (result format as above).
     """
     if depth is not None:
         enum = SignedRcfEnumeration(sym_constant=constant, cycle_len_range=cycle_range, depth=depth,
                                     coefficients_limit=coeff_lim, poly_deg=poly_deg, min_deg=min_deg,
-                                    custom_enum=custom_enum, do_print=do_print)
+                                    custom_enum=custom_enum, do_print=do_print,
+                                    lhs_enumeration=lhs_mode, primes=primes,
+                                    early_abort=early_abort, crt_confirm=crt_confirm)
     else:
         enum = SignedRcfEnumeration(sym_constant=constant, cycle_len_range=cycle_range, coefficients_limit=coeff_lim,
-                                    poly_deg=poly_deg, min_deg=min_deg, custom_enum=custom_enum, do_print=do_print)
+                                    poly_deg=poly_deg, min_deg=min_deg, custom_enum=custom_enum, do_print=do_print,
+                                    lhs_enumeration=lhs_mode, primes=primes,
+                                    early_abort=early_abort, crt_confirm=crt_confirm)
     result_list, recurring_results_dict = enum.find_hits()
     if out_dir:
         path = out_dir
